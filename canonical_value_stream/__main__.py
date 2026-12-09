@@ -12,6 +12,7 @@ import sys
 import time
 
 from . import Error, Limits, check_time, decode, encode_events, write_all
+from .importer import ImportMetrics, import_canonical
 
 PREFIX = '.cvs1-'
 SPACE = re.compile(r'[ \t]*')
@@ -29,7 +30,7 @@ def ready(fd, deadline):
     check_time(deadline)
 
 
-def blocks(fd, size, deadline):
+def blocks(fd, size, deadline, metrics=None):
     while True:
         check_time(deadline)
         try:
@@ -37,6 +38,8 @@ def blocks(fd, size, deadline):
         except BlockingIOError:
             ready(fd, deadline)
             continue
+        if metrics is not None:
+            metrics.note_read(size, len(chunk))
         if not chunk:
             return
         yield chunk
@@ -233,9 +236,30 @@ def publish(path, input_stat, generate, deadline):
         os.close(directory)
 
 
+def run_import(args, fd, limits, deadline):
+    trace = bool(getattr(args, 'metrics', False)
+                 or os.environ.get('CVS1_IMPORT_METRICS') == '1')
+    metrics = ImportMetrics(trace=trace)
+    parent, name = os.path.split(args.output)
+    if not name or name.lower().startswith(PREFIX):
+        raise Error('output_name')
+    chunks = blocks(fd, limits.block, deadline, metrics)
+
+    def generate(temp):
+        return import_canonical(chunks, temp, directory=parent or '.', limits=limits,
+                                deadline=deadline, metrics=metrics)
+
+    result = publish(args.output, os.fstat(fd), generate, deadline)
+    if trace:
+        result = dict(result, metrics=metrics.report())
+    return result
+
+
 def run(args, limits):
     deadline = time.monotonic() + limits.seconds
     with source(args.input) as fd:
+        if args.action == 'import':
+            return run_import(args, fd, limits, deadline)
         chunks = blocks(fd, limits.block, deadline)
         if args.action == 'verify':
             return decode(chunks, limits=limits, deadline=deadline)
@@ -302,14 +326,22 @@ def run(args, limits):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='action', required=True)
-    for action in ('encode', 'decode', 'verify'):
-        command = commands.add_parser(action)
+    subparsers = {}
+    for action in ('encode', 'decode', 'verify', 'import'):
+        aliases = ('ingest',) if action == 'import' else ()
+        command = commands.add_parser(action, aliases=aliases)
+        subparsers[action] = command
         command.add_argument('input')
         if action != 'verify':
             command.add_argument('--output', required=True)
         for name in Limits.__dataclass_fields__:
             command.add_argument('--max-' + name, type=float if name == 'seconds' else int)
+    subparsers['import'].add_argument(
+        '--metrics', action='store_true',
+        help='include tracemalloc peak, staging high-water and request sizes in JSON output')
     args = parser.parse_args()
+    if args.action == 'ingest':  # alias of the order-tolerant import entry
+        args.action = 'import'
     overrides = {key[4:]: value for key, value in vars(args).items()
                  if key.startswith('max_') and value is not None}
     try:

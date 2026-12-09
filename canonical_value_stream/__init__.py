@@ -51,11 +51,13 @@ class Container:
     count: int = 0
     previous: bytes | None = None
     needs_key: bool = True
+    seen: set[bytes] | None = None
 
 
 class Tree:
-    def __init__(self, limits):
+    def __init__(self, limits, unordered=False):
         self.limits = limits
+        self.unordered = unordered
         self.stack = []
         self.root = None
         self.nodes = self.payload = 0
@@ -89,7 +91,8 @@ class Tree:
         if self.root is None:
             self.root = kind
         if kind in ('map', 'array'):
-            self.stack.append(Container(kind))
+            seen = set() if self.unordered and kind == 'map' else None
+            self.stack.append(Container(kind, seen=seen))
             return kind + '_start'
         return kind
 
@@ -103,6 +106,14 @@ class Tree:
 
     def key(self, data, offset):
         top = self.stack[-1]
+        if self.unordered:
+            # Key arrival order is relaxed, but every key of one map must be
+            # unique. The offset is the second key's last byte (or the length
+            # byte for an empty key), supplied by the payload completion site.
+            if data in top.seen:
+                raise Error('duplicate_key', offset)
+            top.seen.add(data)
+            return
         if top.previous is not None and data <= top.previous:
             raise Error('duplicate_key' if data == top.previous else 'key_order', offset)
         top.previous = data
@@ -110,8 +121,9 @@ class Tree:
 
 class Decoder:
     """Incremental event session. Events are provisional until finish succeeds."""
-    def __init__(self, receive=None, *, limits=Limits(), deadline=None):
+    def __init__(self, receive=None, *, limits=Limits(), deadline=None, unordered=False):
         self.limits = limits
+        self.unordered = unordered
         self.active = False
         self.reset(receive, deadline=deadline)
 
@@ -121,7 +133,7 @@ class Decoder:
         self.deadline = _deadline(self.limits, deadline)
         self.receive = receive
         self.state = 'header'
-        self.tree = Tree(self.limits)
+        self.tree = Tree(self.limits, self.unordered)
         self.digest = hashlib.sha256()
         self.offset = 0
         self.buffer = bytearray()
@@ -322,8 +334,8 @@ def _summary(tree, digest):
     return {'root_type': tree.root, 'nodes': tree.nodes, 'sha256': digest.hex()}
 
 
-def decode(chunks, receive=None, *, limits=Limits(), deadline=None):
-    session = Decoder(receive, limits=limits, deadline=deadline)
+def decode(chunks, receive=None, *, limits=Limits(), deadline=None, unordered=False):
+    session = Decoder(receive, limits=limits, deadline=deadline, unordered=unordered)
     try:
         for chunk in chunks:
             session.feed(chunk)
@@ -334,7 +346,7 @@ def decode(chunks, receive=None, *, limits=Limits(), deadline=None):
         raise
 
 
-def decode_value(chunks, *, limits=Limits(), deadline=None):
+def decode_value(chunks, *, limits=Limits(), deadline=None, unordered=False):
     stack = []
     root = None
 
@@ -366,7 +378,7 @@ def decode_value(chunks, *, limits=Limits(), deadline=None):
             stack.append([value, None])
 
     try:
-        decode(chunks, build, limits=limits, deadline=deadline)
+        decode(chunks, build, limits=limits, deadline=deadline, unordered=unordered)
     except BaseException:
         root = None
         stack.clear()
@@ -525,3 +537,6 @@ def encode(value, write, *, limits=Limits(), deadline=None):
             raise Error('event')
 
     return encode_events(visit(value), write, limits=limits, deadline=deadline)
+
+
+from .importer import ImportMetrics, import_canonical  # noqa: E402,F401

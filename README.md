@@ -19,6 +19,15 @@ python3 -B -m canonical_value_stream verify /tmp/cvs-example.bin
 python3 -B -m canonical_value_stream decode /tmp/cvs-example.bin --output /tmp/cvs-result.events
 ```
 
+外部采集器可能按字段到达顺序写出键序不规范的记录。`import` 是归档端的独立导入入口（另有等价可执行脚本 `tools/cvs_import.py`）：它接受一份沿用 CVS1 v1 字节契约、单根边界和全部限额的二进制记录（普通文件或 `-` 标准输入），唯一放宽是每层映射的不同键可按任意顺序出现；导入后按原始 UTF-8 字节排序重写为规范帧并原子发布到 `--output`，产物可直接交给现有 `verify`/`decode`。数组顺序、键值配对、原始字节与标量确切类型均保留；空键合法，Unicode 拼写按原字节区分，同名键可出现在不同映射。相同值的不同键序产出逐字节相同的规范帧，且与 `encode` 对该值的结果一致；对发布文件再次 `import` 的产物逐字节一致。
+
+```sh
+python3 -B -m canonical_value_stream import /tmp/collector-record.cvs --output /archive/canonical.cvs
+python3 -B tools/cvs_import.py - --output /archive/canonical.cvs < /tmp/collector-record.cvs
+```
+
+`import` 与其他命令一样在 stdout 输出 `root_type`、`nodes`、`sha256`（此处摘要属于发布的规范帧），失败在 stderr 输出含 `error` 及适用 `offset` 的 JSON。加 `--metrics`（或环境 `CVS1_IMPORT_METRICS=1`）会附带 `metrics`：`tracemalloc_peak`（本次导入 Python 分配峰值）、`staging_peak`（私有暂存逻辑长度合计高水位，含未发布产物与已取消链接仍打开的临时文件）、`read_request_max`/`write_request_max`/字节计数。导入方先完整解析并核对实际收到的字节与帧尾摘要，只有读到真实 EOF 且 `finish()` 成功后才在持锁状态下 fsync、原子替换并同步目录；解析失败、摘要不符、摘要后多余字节、期限到期、写入失败或替换前进程被终止时，既有目标保持原字节。失败或 SIGKILL 留下的 `.cvs1-` 私有暂存件在下次同目标发布时由发布锁逻辑清理，重跑同一有效输入即可发布。乱序记录中同层重复键在第二个键完整时判定，偏移为末个键字节（空键为长度字节）；其余故障类别与偏移完全沿用 [字节规范](FORMAT.md) 的判定顺序，切块不改变结果。现有严格 `verify`/`decode` 仍拒绝原始乱序帧（`key_order`）。
+
 输入可为文件或 `-`。`verify` 验证唯一根、完整摘要和 EOF。三个命令在 stdout 输出一行 JSON，字段为 `root_type`、`nodes`、`sha256`。失败返回非零状态，在 stderr 输出包含 `error` 及适用时 `offset` 的 JSON。偏移从零开始，encode 的偏移对应输入事件行，decode/verify 对应二进制字节。
 
 | 事件 | 行语法 |
@@ -83,6 +92,9 @@ encode 用正式解析器分块读回帧。decode 等输入通过 `finish()`，�
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/cvs-evidence
+python3 -B tools/import_regression.py --report-dir /tmp/cvs-import-evidence
 ```
+
+`tools/import_regression.py` 是导入能力的可执行回归：先运行全量 unittest（含单字节切块故障向量、拒绝偏移、SIGKILL 恢复与种子负载的进程内资源断言），再用种子 61573 生成两份近上限固定输入——31 键 `0000é`..`0030é` 打乱顺序的大映射（31 个 256 KiB 字节值）与含 31 个小映射的数组（每个映射先 `é`→null 再 `a`→256 KiB 字节）；预热一轮后在全新目录执行三轮，每轮两个独立进程并发导入各自输入，按六个实测进程的最大值判定 `tracemalloc` 峰值 ≤ 4 MiB、私有暂存逻辑长度峰值 ≤ 20 MiB、读写请求 ≤ 64 KiB，并独立核验规范字节与 `cvs.encode` 一致、`verify`/`decode` 可消费、二次导入逐字节相同、严格 `verify` 仍拒绝原始乱序帧。末行输出 `systems-import-v1` JSON，报告写入 `import-regression.json`。
 
 基线在临时目录构建、运行全量测试，并以两个同步工作进程执行一轮预热和三轮实测。每轮处理 24 个根，每根执行一次分块编码、事件解码与整值解码。最后一行是 `systems-baseline-v1` JSON，含完整测试 stdout/stderr、工作进程日志、轮次数据和执行环境。吞吐取实测三轮中位数。峰值 RSS 由控制器使用 `wait4` 回收六个实测工作 PID 后，按操作系统单位归一，取最大单进程生命周期值。运行环境由报告记录，性能数字仅用于实际测量平台。
