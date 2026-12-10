@@ -525,3 +525,21 @@ def encode(value, write, *, limits=Limits(), deadline=None):
             raise Error('event')
 
     return encode_events(visit(value), write, limits=limits, deadline=deadline)
+
+
+from .compare import (  # noqa: E402
+    CompareResult,
+    Difference,
+    IndexPath,
+    KeyPath,
+    Observation,
+    SideIssue,
+    compare,
+    result_to_jsonable,
+)
+
+__all__ = [
+    'HEADER', 'Error', 'Limits', 'Decoder', 'Tree', 'encode', 'encode_events',
+    'decode', 'decode_value', 'compare', 'CompareResult', 'Difference',
+    'Observation', 'SideIssue', 'KeyPath', 'IndexPath', 'result_to_jsonable',
+]

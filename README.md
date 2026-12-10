@@ -53,6 +53,33 @@ summary = session.finish()
 
 `encode(value, write)` 接受确切的 `None`、`bool`、`int`、`bytes`、`str`、`list` 和文本键 `dict`。构造帧期间保持输入对象稳定。映射自动排序，环报 `cycle`，共享子对象每次展开都计费。`encode_events(iterable, write)` 接受与表中事件同名的元组或列表，字节参数直接传 `bytes`。写入器接收最长 `Limits.block` 的临时只读视图或视图片段，返回实际写入字节数。短写继续，零写失败。编码出错时丢弃本次输出。`decode(chunks, receive)` 返回摘要，`decode_value(chunks)` 仅在成功后返回对象。块可在任何字节切分。`receive(event)` 同步处理临时事件，成功 `finish()` 前由调用方暂存或丢弃。回调异常终止会话。`reset(receive=None, deadline=None)` 开始无关的新根并更换回调。每个会话由一个调用方串行驱动，拒绝重入。不同会话可独立运行。
 
+### 双帧比较
+
+```python
+from canonical_value_stream import compare
+
+result = compare(left_chunks, right_chunks)   # 两个独立的字节块可迭代对象
+```
+
+`left`/`right` 各为一份 CVS1 帧的字节块输入：可以是一次性生成器、块列表，或直接传 `bytes`/`bytearray`/`memoryview`；两侧切块位置可以完全不同。比较器对每侧只消费一次，复用同一套头、标签、LEB128、严格 UTF-8、键序、预算与摘要/EOF 校验规则（`left_limits`/`right_limits`/`limits` 可分别收紧限额，`deadline` 为共享的绝对期限）。
+
+返回 `CompareResult`，`status` 为：
+
+- `equal`：两侧都通过完整 CVS1 v1 校验并到达真实 EOF，值树相同；
+- `different`：两侧均有效，`difference` 给出规范遍历顺序下的首处差异；
+- `invalid`：至少一侧有字节格式或限额错误，`issues` 按左、右顺序给出每侧首个错误的 `role`（`'left'`/`'right'`）、与单独 `verify` 一致的 `category` 和零基 `offset`；此时 `difference` 为 `None`——即使差异在遍历中已经定位，迟到的摘要/语法/预算错误仍否决比较。
+
+`Difference.path` 是元组：数组步为零基 `int` 下标，映射步为按原始 UTF-8 拼写保留的 `str` 键（空键为 `''`，不做 Unicode 归一化），根路径为 `()`；`Difference.steps` 提供带类型的 `IndexPath(index)`/`KeyPath(key, raw)`。映射按键的原始 UTF-8 字节归并，共有成员先深入比较其内容，再继续后续成员；容器类型不同时差异落在该容器位置。`Difference.divergence` 为 `value`（同类型标量值不同）、`type`（类型/容器种类不同）或 `member`（某侧缺少该映射成员或数组元素）。`Difference.left/right` 是 `Observation`：`kind` 保留 `null`/`bool`/`int`/`bytes`/`text`/`array`/`map` 或 `missing`；存在一侧的 `span` 是其值在**原帧**中的零基半开区间 `[start, end)`，覆盖完整值（容器含闭合 `08`，映射成员从值标签开始而非键标签），可直接切出片段重新封装验证。诊断、路径与区间均与切块方式无关；每次调用新建全部状态，失败后同进程可用新输入再次比较。`result_to_jsonable(result)` 输出可 JSON 序列化的报告；CLI 亦提供 `python3 -B -m canonical_value_stream compare LEFT RIGHT [--max-名称 …]`（`different`/`equal` 退出 0，`invalid` 退出 1，报告为 stdout 单行 JSON）。
+
+小帧回归覆盖单字节切分、空键与数组下标、缺失与 null、布尔与整数、文本与字节、容器/映射值区间、根路径、截断、尾随字节、双侧错误顺序、迟到错误裁决、修复后再比较、限额收紧以及与独立解码器的错误对齐：
+
+```sh
+python3 -B -m unittest discover -s tests
+python3 -B tools/verify_compare.py --report-dir /tmp/cvs-compare-evidence
+```
+
+`tools/verify_compare.py` 先运行完整测试套件，再在单个 Python 进程内用 `random.Random(61573)` 连续生成 32 个 256 KiB 原始字节值组成根数组、以现有编码器生成左帧；有效差异右帧把第 0 个值首字节置零并重新生成，迟到错误变体翻转差异右帧最后一个摘要字节的最低位。两侧均以不超过 8192 字节的块交付，预热一轮后串行实测三轮；每次调用前启用 `tracemalloc`，从开始消费到返回/拒绝的 Python 分配峰值对每个样本都不得超过 2 MiB（样本生成与独立 `tests/reference.py` 对照在计量区间外）。报告为最后一行 `compare-regression-v1` JSON。
+
 ### 边界与期限
 
 `Limits` 和 CLI 的 `--max-名称` 可收紧下列默认值。所有字节限额按实际编码字节计。帧与事件文件各自限制到对应输入、输出和私有暂存上限。
@@ -83,6 +110,9 @@ encode 用正式解析器分块读回帧。decode 等输入通过 `finish()`，�
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/cvs-evidence
+python3 -B tools/verify_compare.py --report-dir /tmp/cvs-compare-evidence
 ```
+
+`verify_compare.py` 是双帧比较的可执行回归，含小帧核对与 61573 资源 workload 的 2 MiB `tracemalloc` 峰值闸门（详见上文“双帧比较”）。
 
 基线在临时目录构建、运行全量测试，并以两个同步工作进程执行一轮预热和三轮实测。每轮处理 24 个根，每根执行一次分块编码、事件解码与整值解码。最后一行是 `systems-baseline-v1` JSON，含完整测试 stdout/stderr、工作进程日志、轮次数据和执行环境。吞吐取实测三轮中位数。峰值 RSS 由控制器使用 `wait4` 回收六个实测工作 PID 后，按操作系统单位归一，取最大单进程生命周期值。运行环境由报告记录，性能数字仅用于实际测量平台。

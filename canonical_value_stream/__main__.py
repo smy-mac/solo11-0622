@@ -12,6 +12,7 @@ import sys
 import time
 
 from . import Error, Limits, check_time, decode, encode_events, write_all
+from .compare import compare, result_to_jsonable
 
 PREFIX = '.cvs1-'
 SPACE = re.compile(r'[ \t]*')
@@ -299,6 +300,22 @@ def run(args, limits):
         return publish(args.output, os.fstat(fd), generate, deadline)
 
 
+def compare_chunks(path, size, deadline):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        yield from blocks(fd, size, deadline)
+    finally:
+        os.close(fd)
+
+
+def run_compare(args, limits):
+    deadline = time.monotonic() + limits.seconds
+    result = compare(compare_chunks(args.left, limits.block, deadline),
+                      compare_chunks(args.right, limits.block, deadline),
+                      limits=limits, deadline=deadline)
+    return result_to_jsonable(result), result.status
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='action', required=True)
@@ -309,6 +326,11 @@ def main():
             command.add_argument('--output', required=True)
         for name in Limits.__dataclass_fields__:
             command.add_argument('--max-' + name, type=float if name == 'seconds' else int)
+    compare_command = commands.add_parser('compare', help='compare two CVS1 frames')
+    compare_command.add_argument('left')
+    compare_command.add_argument('right')
+    for name in Limits.__dataclass_fields__:
+        compare_command.add_argument('--max-' + name, type=float if name == 'seconds' else int)
     args = parser.parse_args()
     overrides = {key[4:]: value for key, value in vars(args).items()
                  if key.startswith('max_') and value is not None}
@@ -318,6 +340,10 @@ def main():
         print('{"error":"limits"}', file=sys.stderr)
         return 1
     try:
+        if args.action == 'compare':
+            report, status = run_compare(args, limits)
+            print(json.dumps(report, separators=(',', ':'), ensure_ascii=False))
+            return 0 if status != 'invalid' else 1
         print(json.dumps(run(args, limits), separators=(',', ':')))
     except (Error, OSError) as exc:
         error = {'error': exc.category} if isinstance(exc, Error) else {'error': 'io', 'errno': exc.errno}
