@@ -86,3 +86,23 @@ python3 -B tools/verify_baseline.py --report-dir /tmp/cvs-evidence
 ```
 
 基线在临时目录构建、运行全量测试，并以两个同步工作进程执行一轮预热和三轮实测。每轮处理 24 个根，每根执行一次分块编码、事件解码与整值解码。最后一行是 `systems-baseline-v1` JSON，含完整测试 stdout/stderr、工作进程日志、轮次数据和执行环境。吞吐取实测三轮中位数。峰值 RSS 由控制器使用 `wait4` 回收六个实测工作 PID 后，按操作系统单位归一，取最大单进程生命周期值。运行环境由报告记录，性能数字仅用于实际测量平台。
+
+## 大记录的有界内存交接
+
+固定验收样本是恰含两项的根数组：第一项文本依次为 262138 个 U+0000、一个 U+1F600、一个 LF 和一个双引号（UTF-8 恰好 256 KiB）；第二项是 `00..ff` 重复 1024 次的 256 KiB 原始字节。帧长 524337 字节；`decode` 发布的规范事件文件为 2097179 字节，其中文本单行 1572848 字节（NUL 全部固定转义为小写 `\u0000`）。
+
+为把两个 CLI 的 Python 分配峰值压到 4 MiB 以内，事件交接改为有界流式：
+
+- `decode` 的规范事件行不再用 `json.dumps` 一次性构造含补充平面字符的宽字符串（该行会以每字符 4 字节分配约 6 MiB），而是按 2048 字符分块复用同一套 JSON 转义、以 16 KiB 缓冲经既有 `write_all`（仍按 `Limits.block` 切片）直接写入唯一的发布暂存件；哈希与字节计数按实际写出字节进行，发布前读回核验不变。
+- `encode` 的事件行解析不再把整行 UTF-8 解码成宽 `str` 再交给 `scanstring`，而是在累计的一行字节缓冲上直接扫描 JSON：先做与 `bytes.decode` 偏移一致的严格 UTF-8 校验，再逐字符处理空白、结构、`\uXXXX` 与代理对（含孤立代理的既有 `utf8` 诊断和判定顺序），把解码值累积为 UTF-8 字节后一次性还原为标量 `str`。行缓冲在事件交出后、消费者处理前释放。
+- 命令、CVS1 格式、`Limits` 默认值、错误类别/顺序/零基偏移、原子发布与锁语义均未改变；`event_line`/`event_line_size`/`parse_line` 等模块入口保留。
+
+一键可执行回归与资源协议：
+
+```sh
+python3 -B -m unittest discover -s tests          # 34 个测试，含 tests/test_acceptance.py
+python3 -B tools/acceptance.py                     # 测试 + 冻结基线/改动版本的 tracemalloc 协议
+python3 -B tools/acceptance.py measure --report-dir /tmp/cvs-acceptance
+```
+
+`tools/acceptance.py` 先运行全量 unittest，再用固定样本在冻结提交 `8c365d6` 的临时 worktree 与当前工作树上各执行一轮预热和三轮实测；每轮两个独立工作进程经屏障同时启动、各用自己的目录，串行完成成功往返、翻转最后一个摘要字节的 `decode` 与缺少最后 LF 的 `encode`（两次迟到错误都复用已发布目标并核验旧字节不变）。每次转换在 `run()` 消费输入前启动 `tracemalloc`（1 帧），到成功返回或拒绝后取峰值，区间覆盖输入块、转换、读回与发布；进程启动、样本生成和独立对照在区间外。改动版本实测三轮所有进程每次操作的峰值都必须不超过 4 MiB（本机实测约 decode 1.57 MiB、encode 3.13 MiB；冻结基线约 13.3/10.6 MiB）。证据写入 `acceptance.json` 与 `acceptance.sha256`，含环境 cgroup 限额、逐操作峰值、诊断偏移、目标保全和 unittest 日志。测试还覆盖恰好/越过收紧后的 `--max-line`、`--max-events`（含 LF 的实际字节与偏移）、非法 UTF-8/坏转义/孤立代理/缺末 LF、摘要正确但结构畸形的帧、任意切分边界、stdin 不可寻址输入、写/读回故障注入与 SIGKILL 恢复、管道全开但输入已送达时的旧目标保全，以及读写请求不超过 `block`。

@@ -1,6 +1,8 @@
 """File and non-seekable input entry points for CVS1."""
 import argparse
+import binascii
 from contextlib import contextmanager
+import errno
 import fcntl
 import hashlib
 import json
@@ -16,8 +18,22 @@ from . import Error, Limits, check_time, decode, encode_events, write_all
 PREFIX = '.cvs1-'
 SPACE = re.compile(r'[ \t]*')
 INTEGER = re.compile(r'-?(?:0|[1-9][0-9]{0,18})')
+INTEGER_BYTES = re.compile(rb'-?(?:0|[1-9][0-9]{0,18})')
 NON_HEX = re.compile(r'[^0-9a-f]')
 ESCAPED = re.compile(r'["\\\x00-\x1f]')
+
+# Bounded working chunks for streaming canonical event I/O.  A single event
+# line is still accumulated by `lines` (at most one line plus one read block),
+# but the expanded JSON text is never materialized as one wide Python str and
+# the canonical line is never built as one multi-MiB bytes object.
+STRING_CHARS = 2048
+HEX_BYTES = 4096
+LINE_FLUSH = 16 << 10
+_SIMPLE_ESCAPES = {
+    ord('"'): b'"', ord('\\'): b'\\', ord('/'): b'/',
+    ord('b'): b'\b', ord('f'): b'\f', ord('n'): b'\n',
+    ord('r'): b'\r', ord('t'): b'\t',
+}
 
 
 def ready(fd, deadline):
@@ -59,50 +75,195 @@ def lines(chunks, limits):
             buf.extend(chunk[cursor:end])
             cursor = end
             if lf >= 0:
-                yield parse_line(buf[:-1], offset), offset
+                # buf ends with the LF; parse while the bytes are contiguous,
+                # then release the line buffer before the consumer processes
+                # the event so a multi-MiB line is not retained alongside the
+                # parsed scalar.
+                line_offset = offset
+                event = parse_event_line(buf, offset, len(buf) - 1)
                 buf.clear()
                 offset = total
+                yield event, line_offset
     if buf:
         raise Error('truncated_line', total)
 
 
-def parse_line(raw, offset):
+def utf8_error_start(raw, end=None):
+    """First invalid UTF-8 index, matching UnicodeDecodeError.start for a
+    strict full-buffer decode.  Works on bytes/bytearray/memoryview without
+    ever materializing the decoded text."""
+    n = len(raw) if end is None else end
+    i = 0
+    while i < n:
+        c = raw[i]
+        if c < 0x80:
+            i += 1
+            continue
+        if c < 0xC2 or c >= 0xF5:
+            return i
+        if c <= 0xDF:
+            if i + 1 >= n or not 0x80 <= raw[i + 1] <= 0xBF:
+                return i
+            i += 2
+            continue
+        if c <= 0xEF:
+            low = 0xA0 if c == 0xE0 else 0x80
+            high = 0x9F if c == 0xED else 0xBF
+            if i + 1 >= n or not low <= raw[i + 1] <= high:
+                return i
+            if i + 2 >= n or not 0x80 <= raw[i + 2] <= 0xBF:
+                return i
+            i += 3
+            continue
+        low = 0x90 if c == 0xF0 else 0x80
+        high = 0x8F if c == 0xF4 else 0xBF
+        if i + 1 >= n or not low <= raw[i + 1] <= high:
+            return i
+        if i + 2 >= n or not 0x80 <= raw[i + 2] <= 0xBF:
+            return i
+        if i + 3 >= n or not 0x80 <= raw[i + 3] <= 0xBF:
+            return i
+        i += 4
+    return None
+
+
+def _skip_horizontal_ws(raw, i, n):
+    while i < n and raw[i] in (0x20, 0x09):  # space and tab only
+        i += 1
+    return i
+
+
+def _hex_value(raw, i):
+    """Value of the four hex digits at raw[i:i+4], or -1 if not hex."""
+    value = 0
+    for _ in range(4):
+        digit = raw[i]
+        if 0x30 <= digit <= 0x39:
+            value = (value << 4) | (digit - 0x30)
+        elif 0x41 <= digit <= 0x46:
+            value = (value << 4) | (digit - 0x41 + 10)
+        elif 0x61 <= digit <= 0x66:
+            value = (value << 4) | (digit - 0x61 + 10)
+        else:
+            return -1
+        i += 1
+    return value
+
+
+def _append_codepoint(out, code):
+    """Append the UTF-8 encoding of code directly to a bytearray.  Lone
+    surrogates use the surrogate-pass (CESU-8) form so the later decode with
+    errors='surrogatepass' reproduces scanstring's returned str exactly."""
+    if code < 0x80:
+        out.append(code)
+    elif code < 0x800:
+        out.append(0xC0 | (code >> 6))
+        out.append(0x80 | (code & 0x3F))
+    elif code < 0x10000:
+        out.append(0xE0 | (code >> 12))
+        out.append(0x80 | ((code >> 6) & 0x3F))
+        out.append(0x80 | (code & 0x3F))
+    else:
+        out.append(0xF0 | (code >> 18))
+        out.append(0x80 | ((code >> 12) & 0x3F))
+        out.append(0x80 | ((code >> 6) & 0x3F))
+        out.append(0x80 | (code & 0x3F))
+
+
+def _scan_json_string(raw, i, n):
+    """Scan a JSON string whose opening quote is at raw[i].
+
+    Returns (decoded str, index just after the closing quote).  Escape rules
+    mirror json.decoder.scanstring(strict=True), including \\uXXXX and
+    surrogate-pair combining; lone surrogates survive in the returned str and
+    are rejected by the caller with the established utf8 diagnostic.
+    """
+    i += 1  # skip opening quote
+    out = bytearray()
+    while True:
+        if i >= n:
+            raise ValueError('unterminated string')
+        c = raw[i]
+        if c == 0x22:  # closing quote
+            return out.decode('utf-8', 'surrogatepass'), i + 1
+        if c < 0x20:  # literal control character is forbidden in strict mode
+            raise ValueError('control character in string')
+        if c == 0x5C:  # backslash escape
+            i += 1
+            if i >= n:
+                raise ValueError('unterminated escape')
+            esc = raw[i]
+            simple = _SIMPLE_ESCAPES.get(esc)
+            if simple is not None:
+                out.extend(simple)
+                i += 1
+                continue
+            if esc != 0x75:  # 'u'
+                raise ValueError('invalid escape')
+            if i + 5 > n:
+                raise ValueError('invalid \\uXXXX escape')
+            code = _hex_value(raw, i + 1)
+            if code < 0:
+                raise ValueError('invalid \\uXXXX escape')
+            i += 5  # position just past the four hex digits
+            if 0xD800 <= code <= 0xDBFF and i + 1 < n and raw[i] == 0x5C and raw[i + 1] == 0x75:
+                if i + 6 > n:
+                    raise ValueError('invalid \\uXXXX escape')
+                low = _hex_value(raw, i + 2)
+                if low < 0:
+                    raise ValueError('invalid \\uXXXX escape')
+                if 0xDC00 <= low <= 0xDFFF:
+                    code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00))
+                    i += 6  # consume the low surrogate escape
+            _append_codepoint(out, code)
+            continue
+        # Ordinary content: copy the whole run of direct UTF-8 bytes.  The
+        # line-level validator already proved this run is strict UTF-8.
+        j = i + 1
+        while j < n:
+            d = raw[j]
+            if d == 0x22 or d == 0x5C or d < 0x20:
+                break
+            j += 1
+        out.extend(raw[i:j])
+        i = j
+
+
+def parse_event_line(raw, offset, end=None):
+    """Parse one event line (LF excluded via `end`) from UTF-8 bytes.
+
+    Diagnostic categories and offsets match the previous whole-line
+    decode + json.scanstring implementation.
+    """
+    n = len(raw) if end is None else end
+    bad = utf8_error_start(raw, n)
+    if bad is not None:
+        raise Error('utf8', offset + bad)
     try:
-        text = raw.decode('utf-8')
-    except UnicodeDecodeError as exc:
-        raise Error('utf8', offset + exc.start) from exc
-
-    def skip(index):
-        return SPACE.match(text, index).end()
-
-    def string(index):
-        if text[index:index + 1] != '"':
+        i = _skip_horizontal_ws(raw, 0, n)
+        if i >= n or raw[i] != 0x5B:  # '['
             raise ValueError
-        return json.decoder.scanstring(text, index + 1, True)
-
-    try:
-        index = skip(0)
-        if text[index:index + 1] != '[':
-            raise ValueError
-        name, index = string(skip(index + 1))
+        i = _skip_horizontal_ws(raw, i + 1, n)
+        name, i = _scan_json_string(raw, i, n)
         event = [name]
-        index = skip(index)
-        if text[index:index + 1] == ',':
-            index = skip(index + 1)
-            if text[index:index + 1] == '"':
-                value, index = string(index)
-            elif text.startswith('true', index):
-                value, index = True, index + 4
-            elif text.startswith('false', index):
-                value, index = False, index + 5
+        i = _skip_horizontal_ws(raw, i, n)
+        if i < n and raw[i] == 0x2C:  # ','
+            i = _skip_horizontal_ws(raw, i + 1, n)
+            if i < n and raw[i] == 0x22:
+                value, i = _scan_json_string(raw, i, n)
+            elif raw[i:i + 4] == b'true':
+                value, i = True, i + 4
+            elif raw[i:i + 5] == b'false':
+                value, i = False, i + 5
             else:
-                token = INTEGER.match(text, index)
+                token = INTEGER_BYTES.match(raw, i)
                 if token is None:
                     raise ValueError
-                value, index = int(token[0]), token.end()
+                value = int(token.group(0))
+                i = token.end()
             event.append(value)
-            index = skip(index)
-        if text[index:index + 1] != ']' or skip(index + 1) != len(text):
+            i = _skip_horizontal_ws(raw, i, n)
+        if i >= n or raw[i] != 0x5D or _skip_horizontal_ws(raw, i + 1, n) != n:  # ']'
             raise ValueError
     except ValueError as exc:
         raise Error('event_line', offset) from exc
@@ -116,7 +277,13 @@ def parse_line(raw, offset):
     return event
 
 
+# Backwards-compatible name: the previous whole-line parser accepted the line
+# content without its trailing LF; parse_event_line defaults `end` to len(raw).
+parse_line = parse_event_line
+
+
 def event_line_size(event):
+    """Exact canonical line length including LF, without building the line."""
     name = event[0]
     size = len(name) + 5  # ["name"] plus LF
     if len(event) == 1:
@@ -125,9 +292,23 @@ def event_line_size(event):
     if name == 'bytes':
         return size + 3 + 2 * len(value)
     if name in ('key', 'text'):
-        escapes = sum(1 if match[0] in '\b\f\n\r\t"\\' else 5
-                      for match in ESCAPED.finditer(value))
-        return size + 3 + len(value.encode('utf-8')) + escapes
+        utf8_bytes = 0
+        escape_extra = 0
+        for ch in value:
+            code = ord(ch)
+            if code < 0x80:
+                utf8_bytes += 1
+            elif code < 0x800:
+                utf8_bytes += 2
+            elif code < 0x10000:
+                utf8_bytes += 3
+            else:
+                utf8_bytes += 4
+            if ch == '"' or ch == '\\' or ch in '\b\f\n\r\t':
+                escape_extra += 1  # two replacement bytes instead of one
+            elif code < 0x20:
+                escape_extra += 5  # \u00xx: six bytes instead of one
+        return size + 3 + utf8_bytes + escape_extra
     return size + 1 + len(json.dumps(value))
 
 
@@ -135,6 +316,78 @@ def event_line(event):
     if event[0] == 'bytes':
         event = ('bytes', event[1].hex())
     return (json.dumps(event, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+
+
+class StreamEventLine:
+    """Accumulate canonical event bytes in a bounded buffer.
+
+    Every byte is hashed and counted exactly once as it is accepted; the buffer
+    is flushed through the same block-chunked writer as every other output, so
+    individual write requests stay within ``limits.block``.
+    """
+
+    def __init__(self, write, deadline, block, hasher):
+        self.write = write
+        self.deadline = deadline
+        self.block = block
+        self.hasher = hasher
+        self.length = 0
+        self.buf = bytearray()
+
+    def write_bytes(self, data):
+        self.hasher.update(data)
+        self.length += len(data)
+        self.buf.extend(data)
+        if len(self.buf) >= LINE_FLUSH:
+            self.flush()
+
+    def flush(self):
+        if not self.buf:
+            return
+        write_all(self.write, self.buf, self.deadline, self.block)
+        self.buf.clear()
+
+    def finish(self):
+        self.flush()
+
+
+def emit_event_line(event, sink):
+    """Write one event in the fixed compact direct-UTF-8 canonical form without
+    building the whole expanded line (or its wide JSON str) at once."""
+    name = event[0]
+    if len(event) == 1:
+        sink.write_bytes(b'["' + name.encode('ascii') + b'"]\n')
+        return
+    if name == 'bool':
+        sink.write_bytes(b'["bool",' + (b'true' if event[1] else b'false') + b']\n')
+        return
+    if name == 'int':
+        sink.write_bytes(b'["int",' + str(event[1]).encode('ascii') + b']\n')
+        return
+    if name == 'bytes':
+        raw = event[1]
+        sink.write_bytes(b'["bytes","')
+        for start in range(0, len(raw), HEX_BYTES):
+            sink.write_bytes(binascii.hexlify(raw[start:start + HEX_BYTES]))
+        sink.write_bytes(b'"]\n')
+        return
+    # text / key: chunk the scalar so each json.dumps temporary is bounded;
+    # escaping is local to a character and chunk boundaries are code points.
+    value = event[1]
+    sink.write_bytes(b'["' + name.encode('ascii') + b'","')
+    for start in range(0, len(value), STRING_CHARS):
+        chunk = value[start:start + STRING_CHARS]
+        rendered = json.dumps(chunk, ensure_ascii=False, separators=(',', ':'))
+        encoded = rendered.encode('utf-8')
+        sink.write_bytes(encoded[1:-1])  # strip the two surrounding quotes
+    sink.write_bytes(b'"]\n')
+
+
+def test_fault(name):
+    """Test-only deterministic I/O fault hook (default off), mirroring the
+    CVS1_TEST_BARRIER interruption harness."""
+    if os.environ.get('CVS1_TEST_' + name) == '1':
+        raise OSError(errno.EIO, 'injected ' + name.lower() + ' failure')
 
 
 @contextmanager
@@ -242,6 +495,7 @@ def run(args, limits):
 
         def generate(temp):
             def write(data):
+                test_fault('WRITE_FAIL')
                 return os.write(temp, data)
 
             if args.action == 'encode':
@@ -264,27 +518,27 @@ def run(args, limits):
                         raise
                     raise Error(exc.category, offset) from exc
                 os.lseek(temp, 0, os.SEEK_SET)
+                test_fault('READBACK_FAIL')
                 if decode(blocks(temp, limits.block, deadline), limits=limits, deadline=deadline) != result:
                     raise Error('staging_mismatch')
                 return result
 
             generated = hashlib.sha256()
-            length = 0
+            sink = StreamEventLine(write, deadline, limits.block, generated)
 
             def receive(event):
-                nonlocal length
                 size = event_line_size(event)
                 if size > limits.line:
                     raise Error('line_limit')
-                if size > limits.events - length:
+                if size > limits.events - sink.length:
                     raise Error('events_limit')
-                line = event_line(event)
-                length += len(line)
-                generated.update(line)
-                write_all(write, line, deadline, limits.block)
+                emit_event_line(event, sink)
 
             result = decode(chunks, receive, limits=limits, deadline=deadline)
+            sink.finish()
+            length = sink.length
             os.lseek(temp, 0, os.SEEK_SET)
+            test_fault('READBACK_FAIL')
             reread = hashlib.sha256()
             count = 0
             for chunk in blocks(temp, limits.block, deadline):
