@@ -151,15 +151,16 @@ def source(path):
         os.close(fd)
 
 
-def check_target(directory, name, input_stat):
+def check_target(directory, name, input_stats):
     try:
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
         return
     if not stat.S_ISREG(info.st_mode):
         raise Error('output_type')
-    if os.path.samestat(info, input_stat):
-        raise Error('same_input')
+    for input_stat in input_stats:
+        if input_stat is not None and os.path.samestat(info, input_stat):
+            raise Error('same_input')
 
 
 def private(info):
@@ -296,7 +297,33 @@ def run(args, limits):
                 raise Error('staging_mismatch')
             return result
 
-        return publish(args.output, os.fstat(fd), generate, deadline)
+        return publish(args.output, [os.fstat(fd)], generate, deadline)
+
+
+def run_transplant(args, limits):
+    from .transplant import SideError, _BAD_PATH, execute, parse_path
+
+    deadline = time.monotonic() + limits.seconds
+    # Syntax problems are surfaced only after frame validation, per side;
+    # keep a sentinel so frame parsing can still run first.
+    try:
+        original_path = parse_path(args.original_path)
+    except Error:
+        original_path = _BAD_PATH
+    try:
+        retake_path = parse_path(args.retake_path)
+    except Error:
+        retake_path = _BAD_PATH
+
+    with source(args.original) as original_fd, source(args.retake) as retake_fd:
+        stats = [os.fstat(original_fd), os.fstat(retake_fd)]
+        if args.original == '-':
+            stats[0] = None  # stdin has no identity for same-file checks
+        try:
+            return execute(original_fd, retake_fd, original_path, retake_path,
+                           args.output, limits, deadline, stats, publish)
+        except SideError as exc:
+            raise Error(f'{exc.side}_{exc.category}', exc.offset) from exc
 
 
 def main():
@@ -309,6 +336,14 @@ def main():
             command.add_argument('--output', required=True)
         for name in Limits.__dataclass_fields__:
             command.add_argument('--max-' + name, type=float if name == 'seconds' else int)
+    transplant = commands.add_parser('transplant')
+    transplant.add_argument('original')
+    transplant.add_argument('retake')
+    transplant.add_argument('--original-path', required=True)
+    transplant.add_argument('--retake-path', required=True)
+    transplant.add_argument('--output', required=True)
+    for name in Limits.__dataclass_fields__:
+        transplant.add_argument('--max-' + name, type=float if name == 'seconds' else int)
     args = parser.parse_args()
     overrides = {key[4:]: value for key, value in vars(args).items()
                  if key.startswith('max_') and value is not None}
@@ -318,7 +353,11 @@ def main():
         print('{"error":"limits"}', file=sys.stderr)
         return 1
     try:
-        print(json.dumps(run(args, limits), separators=(',', ':')))
+        if args.action == 'transplant':
+            result = run_transplant(args, limits)
+        else:
+            result = run(args, limits)
+        print(json.dumps(result, separators=(',', ':')))
     except (Error, OSError) as exc:
         error = {'error': exc.category} if isinstance(exc, Error) else {'error': 'io', 'errno': exc.errno}
         if isinstance(exc, Error) and exc.offset is not None:

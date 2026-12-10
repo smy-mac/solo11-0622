@@ -21,6 +21,23 @@ python3 -B -m canonical_value_stream decode /tmp/cvs-example.bin --output /tmp/c
 
 输入可为文件或 `-`。`verify` 验证唯一根、完整摘要和 EOF。三个命令在 stdout 输出一行 JSON，字段为 `root_type`、`nodes`、`sha256`。失败返回非零状态，在 stderr 输出包含 `error` 及适用时 `offset` 的 JSON。偏移从零开始，encode 的偏移对应输入事件行，decode/verify 对应二进制字节。
 
+### 移植（transplant）
+
+`transplant` 把复采记录中的一个子值拼到原件帧的指定位置，直接发布一份标准 CVS1 v1 帧。原件可以是普通文件或不可寻址的标准输入（`-`），复采件必须是普通文件。两条路径各自是一个 JSON 数组：字符串按原拼写选择映射键（支持空键、不做 Unicode 归一化），非负整数选择数组的零基下标；空路径指向整棵根值，布尔值不能充当下标。
+
+```sh
+python3 -B -m canonical_value_stream transplant original.bin retake.bin \
+  --original-path '["读数",""]' \
+  --retake-path '["复采",0]' \
+  --output published.bin
+```
+
+两份输入都用流式解析器验证到真实 EOF，包括原件中被替换的值和复采件中不会被采用的值。产品在单一暂存文件内按编码字节区间拼接，不物化任何整值；只替换原件路径上的整个值，允许前后类型不同，其余位置的值、类型和顺序保持原样，复采件未选中的值不进入产物。产物与对预期整值执行 `encode` 所得的帧逐字节一致，并经正式解析器读回核验后才原子替换目标。
+
+错误按固定优先级仲裁：在没有 I/O 错误或会话超时的前提下，原件帧错误优先于复采帧错误，两种帧错误都优先于路径错误和合成超限；两条路径都失败时先报告原件路径。帧错误保留 `verify` 的错误类别和零基输入字节偏移，并以 `original_`/`retake_` 前缀指出出错一侧；路径错误（`path_syntax`、`path_missing`、`path_not_container`）与合成超限（`compose_frame_limit`、`compose_node_limit`、`compose_payload_limit`、`compose_depth_limit`）类别互不相同。命中 `null` 算成功，缺失键或下标越界与当前值类型不支持继续查找分别报告。
+
+原件、复采件和产物受同一组 `Limits` 约束，调用方可通过相同的 `--max-名称` 收紧；两份分别合法的输入仍可能在合成后超过累计负载、节点或深度上限而被拒绝。目标不得与任一输入是同一文件。完整帧已送达但管道尚未关闭时目标继续保持旧内容，只有两侧均确认 EOF 且读回核验成功后才原子替换，沿用既有的同目标争用与替换后持久化待确认（`commit_uncertain`）语义。
+
 | 事件 | 行语法 |
 |---|---|
 | 空值 | `["null"]` |
@@ -83,6 +100,10 @@ encode 用正式解析器分块读回帧。decode 等输入通过 `finish()`，�
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/cvs-evidence
+python3 -B tools/verify_transplant.py --report-dir /tmp/cvs-transplant-evidence
 ```
 
 基线在临时目录构建、运行全量测试，并以两个同步工作进程执行一轮预热和三轮实测。每轮处理 24 个根，每根执行一次分块编码、事件解码与整值解码。最后一行是 `systems-baseline-v1` JSON，含完整测试 stdout/stderr、工作进程日志、轮次数据和执行环境。吞吐取实测三轮中位数。峰值 RSS 由控制器使用 `wait4` 回收六个实测工作 PID 后，按操作系统单位归一，取最大单进程生命周期值。运行环境由报告记录，性能数字仅用于实际测量平台。
+
+移植资源回归在离线 2 CPU、2048 MiB、128 PID 环境下，把工作块收紧到 8192 字节，用 `random.Random(61573)` 生成 16 个原件字节值和 18 个复采字节值（各 256 KiB）。每个样本由一个独立 Python 工作进程完成实际移植，输入生成与独立结果对照在工作进程之外；从工作进程消费首份输入前到成功发布或拒绝，用 `tracemalloc` 记录该次操作的 Python 分配峰值。每组预热一轮、换新工作目录实测三轮，所有实测样本的峰值均不得超过 2 MiB，并同时验证字节一致、双侧拒绝、合成超限、后段坏摘要拒绝、发布恢复与二次移植。
+
