@@ -407,43 +407,53 @@ def _text(value, cap):
     return raw
 
 
-def encode_events(events, write, *, limits=Limits(), deadline=None):
-    deadline = _deadline(limits, deadline)
-    tree = Tree(limits)
-    digest = hashlib.sha256()
-    offset = 0
-    pending = bytearray()
+_EVENT_TYPES = {'bool': bool, 'int': int, 'bytes': bytes, 'text': str, 'key': str}
+_EVENT_TAGS = {'null': 0, 'int': 3, 'bytes': 4, 'text': 5, 'key': 5,
+               'array_start': 6, 'map_start': 7, 'array_end': 8, 'map_end': 8}
 
-    def output(data, hashed=True):
-        nonlocal offset
-        if len(data) > limits.frame - offset:
-            raise Error('frame_limit', offset)
-        offset += len(data)
+
+class EventEncoder:
+    """Incremental CVS1 frame writer fed one event at a time."""
+    def __init__(self, write, *, limits=Limits(), deadline=None):
+        self.limits = limits
+        self.deadline = _deadline(limits, deadline)
+        self.write = write
+        self.tree = Tree(limits)
+        self.digest = hashlib.sha256()
+        self.offset = 0
+        self.pending = bytearray()
+        self.finished = False
+        self._output(HEADER)
+
+    def _output(self, data, hashed=True):
+        if len(data) > self.limits.frame - self.offset:
+            raise Error('frame_limit', self.offset)
+        self.offset += len(data)
         view = memoryview(data)
-        for cursor in range(0, len(view), limits.block):
-            check_time(deadline)
-            piece = view[cursor:cursor + limits.block]
+        for cursor in range(0, len(view), self.limits.block):
+            check_time(self.deadline)
+            piece = view[cursor:cursor + self.limits.block]
             if hashed:
-                digest.update(piece)
-            space = limits.block - len(pending)
-            pending.extend(piece[:space])
-            if len(pending) == limits.block:
-                write_all(write, pending, deadline, limits.block)
-                pending.clear()
-            pending.extend(piece[space:])
+                self.digest.update(piece)
+            space = self.limits.block - len(self.pending)
+            self.pending.extend(piece[:space])
+            if len(self.pending) == self.limits.block:
+                write_all(self.write, self.pending, self.deadline, self.limits.block)
+                self.pending.clear()
+            self.pending.extend(piece[space:])
 
-    output(HEADER)
-    types = {'bool': bool, 'int': int, 'bytes': bytes, 'text': str, 'key': str}
-    tags = {'null': 0, 'int': 3, 'bytes': 4, 'text': 5, 'key': 5,
-            'array_start': 6, 'map_start': 7, 'array_end': 8, 'map_end': 8}
-    for event in events:
-        check_time(deadline)
+    def feed(self, event):
+        check_time(self.deadline)
+        if self.finished:
+            raise Error('terminal')
+        limits = self.limits
+        tree = self.tree
         if type(event) not in (tuple, list) or not event or type(event[0]) is not str:
             raise Error('event')
         name = event[0]
-        expected = types.get(name)
+        expected = _EVENT_TYPES.get(name)
         if expected is None:
-            if name not in tags or len(event) != 1:
+            if name not in _EVENT_TAGS or len(event) != 1:
                 raise Error('event')
         elif len(event) != 2 or type(event[1]) is not expected:
             raise Error('event')
@@ -453,34 +463,47 @@ def encode_events(events, write, *, limits=Limits(), deadline=None):
             kind = 'end'
         else:
             kind = name.removesuffix('_start')
-        tree.begin(kind, offset)
+        tree.begin(kind, self.offset)
         payload = b''
-        header = bytes([tags[name]]) if name != 'bool' else bytes([1 + event[1]])
+        header = bytes([_EVENT_TAGS[name]]) if name != 'bool' else bytes([1 + event[1]])
         if name == 'int':
             number = event[1]
             if not -(1 << 63) <= number < 1 << 63:
                 raise Error('int_range')
             raw = _leb((number << 1) ^ (number >> 63))
-            tree.charge(name, len(raw), offset)
+            tree.charge(name, len(raw), self.offset)
             header += raw
         elif name in ('text', 'key', 'bytes'):
             cap = limits.key if name == 'key' else limits.scalar
             payload = event[1] if name == 'bytes' else _text(event[1], cap)
-            tree.charge(name, len(payload), offset)
+            tree.charge(name, len(payload), self.offset)
             if name == 'key':
-                tree.key(payload, offset)
+                tree.key(payload, self.offset)
             header += _leb(len(payload))
-        if len(header) + len(payload) + 33 > limits.frame - offset:
-            raise Error('frame_limit', offset)
-        output(header)
-        output(payload)
-    if not tree.done:
-        raise Error('incomplete_events')
-    output(b'\xfe')
-    checksum = digest.digest()
-    output(checksum, False)
-    write_all(write, pending, deadline, limits.block)
-    return _summary(tree, checksum)
+        if len(header) + len(payload) + 33 > limits.frame - self.offset:
+            raise Error('frame_limit', self.offset)
+        self._output(header)
+        self._output(payload)
+
+    def finish(self):
+        if self.finished:
+            raise Error('terminal')
+        if not self.tree.done:
+            raise Error('incomplete_events')
+        self._output(b'\xfe')
+        checksum = self.digest.digest()
+        self._output(checksum, False)
+        write_all(self.write, self.pending, self.deadline, self.limits.block)
+        self.pending.clear()
+        self.finished = True
+        return _summary(self.tree, checksum)
+
+
+def encode_events(events, write, *, limits=Limits(), deadline=None):
+    encoder = EventEncoder(write, limits=limits, deadline=deadline)
+    for event in events:
+        encoder.feed(event)
+    return encoder.finish()
 
 
 def encode(value, write, *, limits=Limits(), deadline=None):

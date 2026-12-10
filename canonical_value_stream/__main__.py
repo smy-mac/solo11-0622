@@ -11,7 +11,8 @@ import stat
 import sys
 import time
 
-from . import Error, Limits, check_time, decode, encode_events, write_all
+from . import Error, EventEncoder, Limits, check_time, decode, encode_events, write_all
+from .cbor import CborEncoder, cbor_decode, compact
 
 PREFIX = '.cvs1-'
 SPACE = re.compile(r'[ \t]*')
@@ -235,6 +236,7 @@ def publish(path, input_stat, generate, deadline):
 
 def run(args, limits):
     deadline = time.monotonic() + limits.seconds
+    staging = [0]
     with source(args.input) as fd:
         chunks = blocks(fd, limits.block, deadline)
         if args.action == 'verify':
@@ -268,6 +270,41 @@ def run(args, limits):
                     raise Error('staging_mismatch')
                 return result
 
+            if args.action == 'export':
+                encoder = CborEncoder(write, limits=limits, deadline=deadline)
+                result = decode(chunks, encoder.feed, limits=limits, deadline=deadline)
+                final = encoder.finish()
+                staging[0] = encoder.offset
+                if compact(temp, encoder.positions, encoder.counts, encoder.offset,
+                           limits.block, deadline) != final:
+                    raise Error('staging_mismatch')
+                os.lseek(temp, 0, os.SEEK_SET)
+                probe = EventEncoder(lambda data: len(data), limits=limits, deadline=deadline)
+                cbor_decode(blocks(temp, limits.block, deadline), probe.feed,
+                            limits=limits, deadline=deadline)
+                if probe.finish() != result:
+                    raise Error('staging_mismatch')
+                return result
+
+            if args.action == 'import':
+                encoder = EventEncoder(write, limits=limits, deadline=deadline)
+
+                def receive(event):
+                    try:
+                        encoder.feed(event)
+                    except Error as exc:
+                        raise Error(exc.category) from exc
+
+                cbor_decode(chunks, receive, limits=limits, deadline=deadline)
+                try:
+                    result = encoder.finish()
+                except Error as exc:
+                    raise Error(exc.category) from exc
+                os.lseek(temp, 0, os.SEEK_SET)
+                if decode(blocks(temp, limits.block, deadline), limits=limits, deadline=deadline) != result:
+                    raise Error('staging_mismatch')
+                return result
+
             generated = hashlib.sha256()
             length = 0
 
@@ -296,13 +333,23 @@ def run(args, limits):
                 raise Error('staging_mismatch')
             return result
 
-        return publish(args.output, os.fstat(fd), generate, deadline)
+        def measured(temp):
+            try:
+                return generate(temp)
+            finally:
+                staging[0] = max(staging[0], os.fstat(temp).st_size)
+
+        result = publish(args.output, os.fstat(fd), measured, deadline)
+        if os.environ.get('CVS1_MEASURE') == '1':
+            result = dict(result)
+            result['staging_peak'] = staging[0]
+        return result
 
 
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='action', required=True)
-    for action in ('encode', 'decode', 'verify'):
+    for action in ('encode', 'decode', 'verify', 'export', 'import'):
         command = commands.add_parser(action)
         command.add_argument('input')
         if action != 'verify':
@@ -317,12 +364,22 @@ def main():
     except ValueError:
         print('{"error":"limits"}', file=sys.stderr)
         return 1
+    measure = os.environ.get('CVS1_MEASURE') == '1'
+    if measure:
+        import tracemalloc
+        tracemalloc.start()
     try:
-        print(json.dumps(run(args, limits), separators=(',', ':')))
+        result = run(args, limits)
+        if measure:
+            result = dict(result)
+            result['alloc_peak'] = tracemalloc.get_traced_memory()[1]
+        print(json.dumps(result, separators=(',', ':')))
     except (Error, OSError) as exc:
         error = {'error': exc.category} if isinstance(exc, Error) else {'error': 'io', 'errno': exc.errno}
         if isinstance(exc, Error) and exc.offset is not None:
             error['offset'] = exc.offset
+        if measure:
+            error['alloc_peak'] = tracemalloc.get_traced_memory()[1]
         print(json.dumps(error, separators=(',', ':')), file=sys.stderr)
         return 1
     return 0

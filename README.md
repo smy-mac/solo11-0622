@@ -19,7 +19,23 @@ python3 -B -m canonical_value_stream verify /tmp/cvs-example.bin
 python3 -B -m canonical_value_stream decode /tmp/cvs-example.bin --output /tmp/cvs-result.events
 ```
 
-输入可为文件或 `-`。`verify` 验证唯一根、完整摘要和 EOF。三个命令在 stdout 输出一行 JSON，字段为 `root_type`、`nodes`、`sha256`。失败返回非零状态，在 stderr 输出包含 `error` 及适用时 `offset` 的 JSON。偏移从零开始，encode 的偏移对应输入事件行，decode/verify 对应二进制字节。
+输入可为文件或 `-`。`verify` 验证唯一根、完整摘要和 EOF。各命令在 stdout 输出一行 JSON，字段为 `root_type`、`nodes`、`sha256`。失败返回非零状态，在 stderr 输出包含 `error` 及适用时 `offset` 的 JSON。偏移从零开始，encode 的偏移对应输入事件行，decode/verify 对应二进制字节。
+
+## CBOR 交接
+
+归档站的 CVS1 帧与离线工位的 CBOR 文件可以双向转换：
+
+```sh
+python3 -B -m canonical_value_stream export /tmp/cvs-example.bin --output /tmp/cvs-example.cbor
+python3 -B -m canonical_value_stream import /tmp/cvs-example.cbor --output /tmp/cvs-roundtrip.bin
+python3 -B -m canonical_value_stream verify /tmp/cvs-roundtrip.bin
+```
+
+`export` 把 CVS1 帧转成单个 CBOR 数据项，`import` 把 CBOR 数据项转回 CVS1 帧。输入可为文件或 `-`，输出经与其他命令相同的原子发布。合法 CVS1 帧导出再导入得到逐字节相同的帧；合法 CBOR 文件导入再导出得到逐字节相同的文件。两个方向都等真实 EOF 并核验暂存产物后才替换目标，结果与失败 JSON 的形式同其它命令，偏移对应各自输入字节。
+
+工位约定每份 CBOR 文件恰好一个裸数据项：null、false、true、int64、定长字节串、严格 UTF-8 定长文本串、定长数组、定长文本键映射。整数与长度使用最短表示，映射长度按键值对计，每层键按原始 UTF-8 字节严格递增（允许空键，保留 Unicode 原拼写）。标签、浮点、其他简单值与不定长表示一律拒绝。单份输入与单份产物各至多 `frame`（10 MiB）。值与结构遵守与 CVS1 相同的 `scalar`、`key`、`payload`、`nodes`、`depth`、`items` 限额，int 的负载按其 CVS1 LEB128 宽度计。CBOR 输入的错误类别：`type`（非法类型或表示）、`nonminimal`、`int_range`、`utf8`、`duplicate_key`、`key_order`、`length_limit`、`payload_limit`、`node_limit`、`depth_limit`、`item_limit`、`frame_limit`、`truncated`、`trailing`，偏移为适用的输入零基字节偏移；已确定越限的长度或容器数量声明在声明处即拒绝，切块不改变诊断。详见 `canonical_value_stream/cbor.py` 的模块文档。
+
+设置环境变量 `CVS1_MEASURE=1` 时，命令在结果 JSON 附加 `alloc_peak`（转换期间 tracemalloc 峰值字节）与 `staging_peak`（同一区间私有暂存的逻辑长度峰值字节），供 `tools/verify_handoff.py` 核对资源上限。
 
 | 事件 | 行语法 |
 |---|---|
@@ -51,7 +67,9 @@ session.feed(frame[11:])
 summary = session.finish()
 ```
 
-`encode(value, write)` 接受确切的 `None`、`bool`、`int`、`bytes`、`str`、`list` 和文本键 `dict`。构造帧期间保持输入对象稳定。映射自动排序，环报 `cycle`，共享子对象每次展开都计费。`encode_events(iterable, write)` 接受与表中事件同名的元组或列表，字节参数直接传 `bytes`。写入器接收最长 `Limits.block` 的临时只读视图或视图片段，返回实际写入字节数。短写继续，零写失败。编码出错时丢弃本次输出。`decode(chunks, receive)` 返回摘要，`decode_value(chunks)` 仅在成功后返回对象。块可在任何字节切分。`receive(event)` 同步处理临时事件，成功 `finish()` 前由调用方暂存或丢弃。回调异常终止会话。`reset(receive=None, deadline=None)` 开始无关的新根并更换回调。每个会话由一个调用方串行驱动，拒绝重入。不同会话可独立运行。
+`encode(value, write)` 接受确切的 `None`、`bool`、`int`、`bytes`、`str`、`list` 和文本键 `dict`。构造帧期间保持输入对象稳定。映射自动排序，环报 `cycle`，共享子对象每次展开都计费。`encode_events(iterable, write)` 接受与表中事件同名的元组或列表，字节参数直接传 `bytes`。`EventEncoder(write)` 以 `feed(event)` 逐事件推进、`finish()` 收尾，是 `encode_events` 的增量形式。写入器接收最长 `Limits.block` 的临时只读视图或视图片段，返回实际写入字节数。短写继续，零写失败。编码出错时丢弃本次输出。`decode(chunks, receive)` 返回摘要，`decode_value(chunks)` 仅在成功后返回对象。块可在任何字节切分。`receive(event)` 同步处理临时事件，成功 `finish()` 前由调用方暂存或丢弃。回调异常终止会话。`reset(receive=None, deadline=None)` 开始无关的新根并更换回调。每个会话由一个调用方串行驱动，拒绝重入。不同会话可独立运行。
+
+`canonical_value_stream.cbor` 提供交接子集的对应件：`CborDecoder`（与 `Decoder` 相同的会话语义，事件词汇一致）、`cbor_decode(chunks, receive)`、`CborEncoder(write)`（容器计数先写占位，配合 `compact(fd, ...)` 就地把占位头改写成最短形式）。
 
 ### 边界与期限
 
@@ -83,6 +101,9 @@ encode 用正式解析器分块读回帧。decode 等输入通过 `finish()`，�
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/cvs-evidence
+python3 -B tools/verify_handoff.py --report-dir /tmp/cvs-handoff
 ```
 
 基线在临时目录构建、运行全量测试，并以两个同步工作进程执行一轮预热和三轮实测。每轮处理 24 个根，每根执行一次分块编码、事件解码与整值解码。最后一行是 `systems-baseline-v1` JSON，含完整测试 stdout/stderr、工作进程日志、轮次数据和执行环境。吞吐取实测三轮中位数。峰值 RSS 由控制器使用 `wait4` 回收六个实测工作 PID 后，按操作系统单位归一，取最大单进程生命周期值。运行环境由报告记录，性能数字仅用于实际测量平台。
+
+交接回归同样先跑全量测试，再让两个独立工作进程在各自目录同时开始，各自完成固定样本（`random.Random(61573)` 生成的 32 个 256 KiB 字节串组成的根数组）的双向交接：两个方向都从不可寻址标准输入运行，单次数据读写请求不超过 8192 字节。预热一轮后换新目录实测三轮。每次转换由 CLI 用 `tracemalloc` 从消费输入前到发布单独计量，并记录同一区间的暂存峰值；样本生成与发布后的独立字节对照在计量之外。所有实测转换须满足 Python 分配峰值 ≤ 2 MiB、私有暂存逻辑长度合计峰值 ≤ 17 MiB。最后一行是 `handoff-baseline-v1` JSON。
